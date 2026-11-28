@@ -13,12 +13,31 @@ public class TransactionControllers : ControllerBase
     private readonly AppDbContext _db;
 
     public TransactionControllers(AppDbContext db) => _db = db;
-
+    
     [HttpGet]
-    public async Task<ActionResult<List<TransactionDto>>> GetAll()
+    public async Task<ActionResult<PagedResult<TransactionDto>>> GetAll([FromQuery] TransactionQuery query)
     {
-        return await _db.Transactions
+        var q = _db.Transactions.AsQueryable();
+
+        if (query.From.HasValue)
+            q = q.Where(t => t.Date >= query.From.Value);
+
+        if (query.To.HasValue)
+            q = q.Where(t => t.Date <= query.To.Value);
+
+        if (query.CategoryId.HasValue)
+            q = q.Where(t => t.CategoryId == query.CategoryId.Value);
+
+        if (query.Type.HasValue)
+            q = q.Where(t => t.Type == query.Type.Value);
+
+        var totalCount = await q.CountAsync();
+
+        var items = await q
             .OrderByDescending(t => t.Date)
+            .ThenByDescending(t => t.Id)
+            .Skip((query.Page - 1) * query.PageSize)
+            .Take(query.PageSize)
             .Select(t => new TransactionDto
             {
                 Id = t.Id,
@@ -30,9 +49,58 @@ public class TransactionControllers : ControllerBase
                 CategoryName = t.Category.Name
             })
             .ToListAsync();
+
+        return new PagedResult<TransactionDto>
+        {
+            Items = items,
+            Page = query.Page,
+            PageSize = query.PageSize,
+            TotalCount = totalCount
+        };
+    }
+    
+    [HttpGet("summary")]
+    public async Task<ActionResult<MonthlySummaryDto>> GetMonthlySummary(
+        [FromQuery] int year, [FromQuery] int month)
+    {
+        if (year < 1 || year > 9999 || month < 1 || month > 12)
+            return BadRequest("Geçersiz yıl veya ay.");
+
+        var start = new DateTime(year, month, 1, 0, 0, 0, DateTimeKind.Utc);
+        var end = start.AddMonths(1);
+
+        var rows = await _db.Transactions
+            .Where(t => t.Date >= start && t.Date < end)
+            .Select(t => new
+            {
+                t.Amount,
+                t.Type,
+                t.CategoryId,
+                CategoryName = t.Category.Name
+            })
+            .ToListAsync();
+
+        return new MonthlySummaryDto
+        {
+            Year = year,
+            Month = month,
+            TotalIncome = rows.Where(r => r.Type == TransactionType.Income).Sum(r => r.Amount),
+            TotalExpense = rows.Where(r => r.Type == TransactionType.Expense).Sum(r => r.Amount),
+            ByCategory = rows
+                .GroupBy(r => new { r.CategoryId, r.CategoryName, r.Type })
+                .Select(g => new CategorySummaryDto
+                {
+                    CategoryId = g.Key.CategoryId,
+                    CategoryName = g.Key.CategoryName,
+                    Type = g.Key.Type,
+                    Total = g.Sum(r => r.Amount)
+                })
+                .OrderByDescending(c => c.Total)
+                .ToList()
+        };
     }
 
-    [HttpGet("{id}")]
+    [HttpGet("{id:int}")]
     public async Task<ActionResult<TransactionDto>> GetById(int id)
     {
         var transaction = await _db.Transactions
